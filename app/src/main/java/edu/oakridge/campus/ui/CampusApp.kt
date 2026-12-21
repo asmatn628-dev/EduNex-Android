@@ -4746,16 +4746,18 @@ fun CampusApp() {
                         Text("Parent: ${stu.guardianName.ifBlank { "—" }} · ${stu.guardianPhone.ifBlank { "—" }}", style = MaterialTheme.typography.bodySmall)
                         Text("Blood Group: ${stu.bloodGroup.ifBlank { "Not Set" }}", style = MaterialTheme.typography.bodySmall)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            OutlinedButton(
-                                onClick = {
-                                    PdfAndWhatsAppUtils.openWhatsAppNotification(
-                                        context,
-                                        stu.guardianPhone.ifBlank { stu.phone },
-                                        "Update for ${stu.fullName}: Attendance $attRate%, Fee Balance Rs $balance."
-                                    )
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) { Text("WhatsApp") }
+                            if (canTeachOrAdmin) {
+                                OutlinedButton(
+                                    onClick = {
+                                        PdfAndWhatsAppUtils.openWhatsAppNotification(
+                                            context,
+                                            stu.guardianPhone.ifBlank { stu.phone },
+                                            "Update for ${stu.fullName}: Attendance $attRate%, Fee Balance Rs $balance."
+                                        )
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("WhatsApp") }
+                            }
                             OutlinedButton(
                                 onClick = {
                                     val file = PdfAndWhatsAppUtils.exportReportCardPdf(
@@ -4837,16 +4839,18 @@ fun CampusApp() {
                         Text("Class Incharge Of: ${assigned.joinToString(", ") { it.name }.ifBlank { "None" }}", style = MaterialTheme.typography.bodySmall)
                         Text("Section Grades Logged: $gradedCount", style = MaterialTheme.typography.bodySmall)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            OutlinedButton(
-                                onClick = {
-                                    PdfAndWhatsAppUtils.openWhatsAppNotification(
-                                        context,
-                                        tch.phone,
-                                        "Hello ${tch.fullName}, message from ${currentBundle.institute.name}."
-                                    )
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) { Text("WhatsApp") }
+                            if (canTeachOrAdmin) {
+                                OutlinedButton(
+                                    onClick = {
+                                        PdfAndWhatsAppUtils.openWhatsAppNotification(
+                                            context,
+                                            tch.phone,
+                                            "Hello ${tch.fullName}, message from ${currentBundle.institute.name}."
+                                        )
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("WhatsApp") }
+                            }
                             if (isAdmin) {
                                 Button(
                                     onClick = {
@@ -5378,9 +5382,31 @@ fun CampusApp() {
                         val prevAtt = currentBundle.attendance
                             .filter { it.studentId == student.id && it.date < today }
                             .maxByOrNull { it.date }
-                        val statusLabel = (att?.status ?: "unmarked").replaceFirstChar { it.uppercase() }
+                        val leaveForToday = currentBundle.leaveRequests
+                            .filter {
+                                it.requesterRole != "teacher" &&
+                                    it.studentId == student.id &&
+                                    it.startDate.take(10) <= today &&
+                                    it.endDate.take(10) >= today
+                            }
+                            .minByOrNull {
+                                when (it.status) {
+                                    "approved" -> 0
+                                    "pending" -> 1
+                                    else -> 2
+                                }
+                            }
+                        fun formatAttStatus(raw: String?): String = when (raw?.lowercase()) {
+                            "excused", "leave" -> "Leave"
+                            "present" -> "Present"
+                            "late" -> "Late"
+                            "absent" -> "Absent"
+                            null, "" -> "Unmarked"
+                            else -> raw.replaceFirstChar { it.uppercase() }
+                        }
+                        val statusLabel = formatAttStatus(att?.status)
                         val prevLabel = if (prevAtt != null) {
-                            "Previous: ${prevAtt.status.replaceFirstChar { it.uppercase() }} (${prevAtt.date})"
+                            "Previous: ${formatAttStatus(prevAtt.status)} (${prevAtt.date})"
                         } else {
                             "Previous: No prior record"
                         }
@@ -5404,6 +5430,24 @@ fun CampusApp() {
                                             style = MaterialTheme.typography.labelSmall,
                                             color = SlateMuted
                                         )
+                                        if (leaveForToday != null) {
+                                            val lvLabel = when (leaveForToday.status) {
+                                                "approved" -> "Leave Approved"
+                                                "rejected" -> "Leave Rejected"
+                                                else -> "Leave Requested"
+                                            }
+                                            val lvColor = when (leaveForToday.status) {
+                                                "approved" -> Color(0xFF0369A1)
+                                                "rejected" -> Color(0xFFB91C1C)
+                                                else -> Color(0xFFB45309)
+                                            }
+                                            Text(
+                                                if (leaveForToday.reason.isNotBlank()) "$lvLabel (${leaveForToday.reason})" else lvLabel,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = lvColor,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
                                         if (!att?.note.isNullOrBlank()) {
                                             Text(
                                                 "Note: ${att?.note}",
@@ -5420,7 +5464,7 @@ fun CampusApp() {
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        listOf("present", "late", "absent").forEach { status ->
+                                        listOf("present" to "Present", "late" to "Late", "absent" to "Absent", "excused" to "Leave").forEach { (status, btnLabel) ->
                                             val isSelected = att?.status == status
                                             OutlinedButton(
                                                 onClick = {
@@ -5432,12 +5476,12 @@ fun CampusApp() {
                                                             "date" to today,
                                                             "status" to status
                                                         ),
-                                                        notice = "Marked $status."
+                                                        notice = "Marked $btnLabel."
                                                     )
                                                 },
                                                 border = BorderStroke(1.dp, if (isSelected) ForestGreen else HairlineBorder)
                                             ) {
-                                                Text(status.replaceFirstChar { it.uppercase() })
+                                                Text(btnLabel)
                                             }
                                         }
                                         OutlinedButton(

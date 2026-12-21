@@ -367,7 +367,8 @@ object PdfAndWhatsAppUtils {
 
         for (stu in students.take(28)) {
             val rec = attMap[stu.id]
-            val status = (rec?.status ?: "unmarked").uppercase(Locale.US)
+            val rawStatus = rec?.status ?: "unmarked"
+            val status = if (rawStatus.equals("excused", ignoreCase = true)) "LEAVE" else rawStatus.uppercase(Locale.US)
             canvas.drawText(stu.fullName.take(24), 36f, y, bodyPaint)
             canvas.drawText((classMap[stu.classId]?.name ?: stu.section).take(22), 210f, y, bodyPaint)
             canvas.drawText(status, 360f, y, boldPaint)

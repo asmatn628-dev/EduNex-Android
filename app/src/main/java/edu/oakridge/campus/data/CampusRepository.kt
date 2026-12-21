@@ -1489,11 +1489,76 @@ class CampusRepository(context: Context) {
                 val id = str("id")
                 val nextStatus = if (str("status") == "approved") "approved" else "rejected"
                 val note = optStr("reviewNote")
-                bundle.copy(
-                    leaveRequests = bundle.leaveRequests.map { lr ->
-                        if (lr.id == id) lr.copy(status = nextStatus, reviewNote = note ?: lr.reviewNote) else lr
+                var updatedLeave: LeaveRequest? = null
+                val nextLeaves = bundle.leaveRequests.map { lr ->
+                    if (lr.id == id) {
+                        lr.copy(status = nextStatus, reviewNote = note ?: lr.reviewNote).also {
+                            updatedLeave = it
+                        }
+                    } else lr
+                }
+                val lv = updatedLeave
+                val nextAttendance = if (
+                    nextStatus == "approved" &&
+                    lv != null &&
+                    lv.requesterRole != "teacher" &&
+                    !lv.studentId.isNullOrBlank()
+                ) {
+                    val stu = bundle.students.find { it.id == lv.studentId }
+                    val startD = runCatching { LocalDate.parse(lv.startDate.take(10)) }.getOrNull()
+                    val endD = runCatching { LocalDate.parse(lv.endDate.take(10)) }.getOrNull()
+                    if (stu != null && stu.classId.isNotBlank() && startD != null && endD != null && !endD.isBefore(startD)) {
+                        val holidayDates = bundle.calendarEvents
+                            .filter { it.category.equals("holiday", ignoreCase = true) }
+                            .map { it.date.take(10) }
+                            .toSet()
+                        val autoNote = lv.reason.trim().take(160).let { r ->
+                            if (r.isNotBlank()) "Approved leave: $r" else "Approved leave"
+                        }
+                        val attList = bundle.attendance.toMutableList()
+                        var cursor = startD
+                        var steps = 0
+                        while (!cursor.isAfter(endD) && steps < 180) {
+                            val dateIso = cursor.toString()
+                            if (cursor.dayOfWeek != java.time.DayOfWeek.SUNDAY && dateIso !in holidayDates) {
+                                val idx = attList.indexOfFirst { it.studentId == stu.id && it.date == dateIso }
+                                if (idx >= 0) {
+                                    val existing = attList[idx]
+                                    if (existing.status == "absent") {
+                                        attList[idx] = existing.copy(
+                                            status = "excused",
+                                            note = existing.note?.takeIf { it.isNotBlank() } ?: autoNote,
+                                            markedBy = actorName,
+                                            updatedAt = nowIso
+                                        )
+                                    }
+                                } else {
+                                    attList.add(
+                                        AttendanceRecord(
+                                            id = "att-${stu.id}-$dateIso",
+                                            instituteId = bundle.institute.id,
+                                            studentId = stu.id,
+                                            classId = stu.classId,
+                                            date = dateIso,
+                                            status = "excused",
+                                            note = autoNote,
+                                            markedBy = actorName,
+                                            updatedAt = nowIso
+                                        )
+                                    )
+                                }
+                            }
+                            cursor = cursor.plusDays(1)
+                            steps += 1
+                        }
+                        attList
+                    } else {
+                        bundle.attendance
                     }
-                )
+                } else {
+                    bundle.attendance
+                }
+                bundle.copy(leaveRequests = nextLeaves, attendance = nextAttendance)
             }
 
             "UPDATE_INSTITUTE" -> {

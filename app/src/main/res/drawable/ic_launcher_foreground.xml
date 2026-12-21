@@ -1,0 +1,16 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Academic shield + graduation cap crest in WarmCream and GoldAccent -->
+    <path
+        android:fillColor="#FAF8F4"
+        android:pathData="M54,24L26,37L54,50L82,37Z" />
+    <path
+        android:fillColor="#D4A373"
+        android:pathData="M75,41V59H79V39Z" />
+    <path
+        android:fillColor="#FAF8F4"
+        android:pathData="M36,46V62C36,69.5 44.1,76 54,76C63.9,76 72,69.5 72,62V46L54,54.5Z" />
+</vector>

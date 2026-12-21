@@ -1,0 +1,664 @@
+name: Build EduNex Play Store AAB & APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_target:
+        description: 'Artifact type to build (Production mode; forced to APK when test_version is enabled)'
+        required: true
+        type: choice
+        default: 'both'
+        options:
+          - both
+          - apk
+          - aab
+      test_version:
+        description: 'Fast test build: skips auto version bump to preserve Gradle cache, builds APK only, and skips keystore backup upload'
+        required: false
+        type: boolean
+        default: false
+      version_code_override:
+        description: 'Optional versionCode override (leave empty for auto 10000 + run number in production, or unchanged in test mode)'
+        required: false
+        default: ''
+      version_name_override:
+        description: 'Optional versionName override (leave empty for auto 1.3.<run number> in production, or unchanged in test mode)'
+        required: false
+        default: ''
+      auto_clean_previous_data:
+        description: 'Auto delete previous GitHub Actions caches, old artifacts, and old log storage data after build'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  build-release:
+    name: Build EduNex (${{ inputs.test_version && 'test-apk' || inputs.build_target || 'both' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: ${{ github.workflow }}-${{ inputs.test_version && 'test' || 'prod' }}
+      cancel-in-progress: ${{ inputs.test_version == true }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Resolve Build Configuration
+        id: config
+        env:
+          RAW_TARGET: ${{ inputs.build_target || 'both' }}
+          RAW_TEST_VERSION: ${{ inputs.test_version }}
+        run: |
+          TEST_VERSION="false"
+          if [ "$RAW_TEST_VERSION" = "true" ]; then
+            TEST_VERSION="true"
+          fi
+
+          if [ "$TEST_VERSION" = "true" ]; then
+            EFFECTIVE_TARGET="apk"
+          else
+            EFFECTIVE_TARGET="${RAW_TARGET:-both}"
+          fi
+
+          BUILD_AAB="false"
+          BUILD_APK="false"
+          case "$EFFECTIVE_TARGET" in
+            aab)
+              BUILD_AAB="true"
+              ;;
+            apk)
+              BUILD_APK="true"
+              ;;
+            both)
+              BUILD_AAB="true"
+              BUILD_APK="true"
+              ;;
+            *)
+              echo "ERROR: Invalid build_target '$EFFECTIVE_TARGET'. Expected 'apk', 'aab', or 'both'."
+              exit 1
+              ;;
+          esac
+
+          echo "test_version=$TEST_VERSION" >> "$GITHUB_OUTPUT"
+          echo "effective_target=$EFFECTIVE_TARGET" >> "$GITHUB_OUTPUT"
+          echo "build_aab=$BUILD_AAB" >> "$GITHUB_OUTPUT"
+          echo "build_apk=$BUILD_APK" >> "$GITHUB_OUTPUT"
+
+          echo "Mode: test_version=$TEST_VERSION | effective_target=$EFFECTIVE_TARGET | build_aab=$BUILD_AAB | build_apk=$BUILD_APK"
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Configure Android SDK Environment
+        id: check_sdk
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          if [ -d "$SDK_ROOT/platforms/android-35" ] && [ -d "$SDK_ROOT/build-tools/35.0.0" ]; then
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+            echo "Android SDK Platform 35 and Build-Tools 35.0.0 already present on runner."
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache Android SDK Platform 35 & Build-Tools 35.0.0
+        if: steps.check_sdk.outputs.installed != 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.ANDROID_SDK_ROOT }}/platforms/android-35
+            ${{ env.ANDROID_SDK_ROOT }}/build-tools/35.0.0
+          key: android-sdk-35-bt-35.0.0-${{ runner.os }}
+
+      - name: Install Android SDK Platform 35 & Build-Tools 35.0.0 (if missing)
+        if: steps.check_sdk.outputs.installed != 'true'
+        run: |
+          if [ -d "$ANDROID_SDK_ROOT/platforms/android-35" ] && [ -d "$ANDROID_SDK_ROOT/build-tools/35.0.0" ]; then
+            echo "Android SDK Platform 35 and Build-Tools 35.0.0 restored from cache."
+            exit 0
+          fi
+
+          SDKMANAGER=$(find "$ANDROID_SDK_ROOT/cmdline-tools" -name sdkmanager 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER=$(which sdkmanager)
+          fi
+          echo "Using sdkmanager at: $SDKMANAGER"
+
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --install "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+          gradle-home-cache-cleanup: true
+          add-job-summary: never
+          dependency-graph: disabled
+
+      - name: Set Version Code & Version Name
+        env:
+          TEST_VERSION: ${{ steps.config.outputs.test_version }}
+          OVERRIDE_CODE: ${{ github.event.inputs.version_code_override }}
+          OVERRIDE_NAME: ${{ github.event.inputs.version_name_override }}
+        run: |
+          if [ "$TEST_VERSION" = "true" ]; then
+            if [ -n "$OVERRIDE_CODE" ]; then
+              echo "Fast Test mode: applying explicit versionCode override=$OVERRIDE_CODE"
+              sed -i "s/versionCode = [0-9]\+/versionCode = ${OVERRIDE_CODE}/" app/build.gradle.kts
+            else
+              echo "Fast Test mode: skipping auto versionCode bump to preserve Gradle build cache"
+            fi
+            if [ -n "$OVERRIDE_NAME" ]; then
+              echo "Fast Test mode: applying explicit versionName override=$OVERRIDE_NAME"
+              sed -i "s/versionName = \"[^\"]*\"/versionName = \"${OVERRIDE_NAME}\"/" app/build.gradle.kts
+            else
+              echo "Fast Test mode: skipping auto versionName bump to preserve Gradle build cache"
+            fi
+          else
+            if [ -n "$OVERRIDE_CODE" ]; then
+              NEW_VERSION_CODE="$OVERRIDE_CODE"
+            else
+              NEW_VERSION_CODE=$((10000 + GITHUB_RUN_NUMBER))
+            fi
+            if [ -n "$OVERRIDE_NAME" ]; then
+              NEW_VERSION_NAME="$OVERRIDE_NAME"
+            else
+              NEW_VERSION_NAME="1.3.${GITHUB_RUN_NUMBER}"
+            fi
+            echo "Production mode: setting versionCode=$NEW_VERSION_CODE and versionName=$NEW_VERSION_NAME"
+            sed -i "s/versionCode = [0-9]\+/versionCode = ${NEW_VERSION_CODE}/" app/build.gradle.kts
+            sed -i "s/versionName = \"[^\"]*\"/versionName = \"${NEW_VERSION_NAME}\"/" app/build.gradle.kts
+          fi
+          grep -E "versionCode|versionName" app/build.gradle.kts
+
+      - name: Build Selected Artifacts (${{ steps.config.outputs.effective_target }}, fastTest=${{ steps.config.outputs.test_version }})
+        env:
+          TEST_VERSION: ${{ steps.config.outputs.test_version }}
+          EFFECTIVE_TARGET: ${{ steps.config.outputs.effective_target }}
+        run: |
+          PKT_BUILD_TIME=$(TZ='Asia/Karachi' date '+%b %d, %Y • %I:%M %p')
+          echo "Running Gradle build with -PfastTest=$TEST_VERSION (target=$EFFECTIVE_TARGET, PKT=$PKT_BUILD_TIME)"
+          GRADLE_COMMON_ARGS=(
+            "-PfastTest=${TEST_VERSION}"
+            "-PproductionBuildTimePkt=${PKT_BUILD_TIME}"
+            "-Dorg.gradle.jvmargs=-Xmx4g -XX:+UseParallelGC"
+            "--build-cache"
+            "--stacktrace"
+          )
+
+          if [ "$TEST_VERSION" = "true" ]; then
+            echo "Fast Test mode: building release APK..."
+            gradle :app:assembleRelease "${GRADLE_COMMON_ARGS[@]}"
+          else
+            case "$EFFECTIVE_TARGET" in
+              apk)
+                echo "Building Release APK only..."
+                gradle :app:assembleRelease "${GRADLE_COMMON_ARGS[@]}"
+                ;;
+              aab)
+                echo "Building Release AAB only..."
+                gradle :app:bundleRelease "${GRADLE_COMMON_ARGS[@]}"
+                ;;
+              both)
+                echo "Building Release AAB and APK..."
+                gradle :app:bundleRelease :app:assembleRelease "${GRADLE_COMMON_ARGS[@]}"
+                ;;
+              *)
+                echo "ERROR: Invalid effective_target '$EFFECTIVE_TARGET'."
+                exit 1
+                ;;
+            esac
+          fi
+
+      - name: Sign Selected Artifacts with Google Play Upload Keystore
+        env:
+          TEST_VERSION: ${{ steps.config.outputs.test_version }}
+          BUILD_AAB: ${{ steps.config.outputs.build_aab }}
+          BUILD_APK: ${{ steps.config.outputs.build_apk }}
+          UPLOAD_KEYSTORE_BASE64: ${{ secrets.UPLOAD_KEYSTORE_BASE64 }}
+          UPLOAD_STORE_PASSWORD: ${{ secrets.UPLOAD_STORE_PASSWORD }}
+          UPLOAD_KEY_ALIAS: ${{ secrets.UPLOAD_KEY_ALIAS }}
+          UPLOAD_KEY_PASSWORD: ${{ secrets.UPLOAD_KEY_PASSWORD }}
+        run: |
+          mkdir -p dist-keystore
+
+          KEYSTORE_FILE="dist-keystore/edunex-upload.jks"
+          KEY_ALIAS="${UPLOAD_KEY_ALIAS:-upload}"
+
+          if [ -n "$UPLOAD_KEYSTORE_BASE64" ]; then
+            if [ -z "$UPLOAD_STORE_PASSWORD" ]; then
+              echo "ERROR: UPLOAD_KEYSTORE_BASE64 is set, but UPLOAD_STORE_PASSWORD secret is missing."
+              exit 1
+            fi
+            STORE_PASS="$UPLOAD_STORE_PASSWORD"
+            KEY_PASS="${UPLOAD_KEY_PASSWORD:-$STORE_PASS}"
+            echo "::add-mask::$STORE_PASS"
+            echo "::add-mask::$KEY_PASS"
+            echo "Using existing UPLOAD_KEYSTORE_BASE64 from GitHub Secrets..."
+            echo "$UPLOAD_KEYSTORE_BASE64" | tr -d ' \n\r' | base64 -d > "$KEYSTORE_FILE"
+          else
+            GENERATED_PASS=$(openssl rand -hex 16)
+            STORE_PASS="${UPLOAD_STORE_PASSWORD:-$GENERATED_PASS}"
+            KEY_PASS="${UPLOAD_KEY_PASSWORD:-$STORE_PASS}"
+            echo "::add-mask::$STORE_PASS"
+            echo "::add-mask::$KEY_PASS"
+            if [ "$TEST_VERSION" = "true" ]; then
+              echo "::warning::UPLOAD_KEYSTORE_BASE64 is not configured; signing test APK with a temporary generated keystore."
+            else
+              echo "Generating new Google Play Upload Keystore (edunex-upload.jks)..."
+            fi
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_FILE" \
+              -storepass "$STORE_PASS" \
+              -alias "$KEY_ALIAS" \
+              -keypass "$KEY_PASS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=EduNex, OU=Mobile, O=EduNex, L=Lahore, ST=Punjab, C=PK"
+          fi
+
+          EXPECTED_SHA256=$(LC_ALL=C keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$STORE_PASS" -alias "$KEY_ALIAS" \
+            | awk '/SHA256:/ {gsub(/:/, "", $2); print tolower($2); exit}')
+
+          if [ "$BUILD_AAB" = "true" ]; then
+            mkdir -p dist-aab
+            AAB_SOURCE="app/build/outputs/bundle/release/app-release.aab"
+            if [ ! -f "$AAB_SOURCE" ]; then
+              echo "ERROR: AAB not found at $AAB_SOURCE"
+              ls -la app/build/outputs/bundle/release/ || true
+              exit 1
+            fi
+            cp "$AAB_SOURCE" dist-aab/EduNex-release.aab
+
+            # Strip any existing signature from the AAB
+            zip -d dist-aab/EduNex-release.aab "META-INF/MANIFEST.MF" "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/*.EC" || true
+
+            # Sign the AAB with the Google Play Upload Keystore
+            jarsigner -verbose \
+              -sigalg SHA256withRSA \
+              -digestalg SHA-256 \
+              -keystore "$KEYSTORE_FILE" \
+              -storepass "$STORE_PASS" \
+              -keypass "$KEY_PASS" \
+              dist-aab/EduNex-release.aab \
+              "$KEY_ALIAS"
+
+            # Verify the AAB signature
+            jarsigner -verify -verbose -certs dist-aab/EduNex-release.aab
+
+            # Copy standalone native-debug-symbols.zip and R8 mapping.txt if generated
+            SYMBOLS_ZIP="app/build/outputs/native-debug-symbols/release/native-debug-symbols.zip"
+            if [ -f "$SYMBOLS_ZIP" ]; then
+              cp "$SYMBOLS_ZIP" dist-aab/native-debug-symbols.zip
+            fi
+            MAPPING_TXT="app/build/outputs/mapping/release/mapping.txt"
+            if [ -f "$MAPPING_TXT" ]; then
+              cp "$MAPPING_TXT" dist-aab/mapping.txt
+            fi
+          fi
+
+          if [ "$BUILD_APK" = "true" ]; then
+            mkdir -p dist-apk
+            if [ -f "app/build/outputs/apk/release/app-release.apk" ]; then
+              APK_SOURCE="app/build/outputs/apk/release/app-release.apk"
+            elif [ -f "app/build/outputs/apk/release/app-release-unsigned.apk" ]; then
+              APK_SOURCE="app/build/outputs/apk/release/app-release-unsigned.apk"
+            else
+              echo "ERROR: Release APK not found in app/build/outputs/apk/release/"
+              ls -la app/build/outputs/apk/release/ || true
+              exit 1
+            fi
+            echo "Using APK source: $APK_SOURCE"
+            cp "$APK_SOURCE" dist-apk/EduNex-unsigned.apk
+
+            ZIPALIGN=$(find "$ANDROID_SDK_ROOT/build-tools" -name zipalign 2>/dev/null | sort -V | tail -n 1)
+            APKSIGNER=$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)
+            if [ -z "$ZIPALIGN" ] || [ -z "$APKSIGNER" ]; then
+              echo "ERROR: zipalign or apksigner not found in $ANDROID_SDK_ROOT/build-tools"
+              exit 1
+            fi
+
+            zip -d dist-apk/EduNex-unsigned.apk "META-INF/MANIFEST.MF" "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/*.EC" || true
+            "$ZIPALIGN" -P 16 -f 4 dist-apk/EduNex-unsigned.apk dist-apk/EduNex-aligned.apk \
+              || "$ZIPALIGN" -p -f 4 dist-apk/EduNex-unsigned.apk dist-apk/EduNex-aligned.apk
+
+            "$APKSIGNER" sign \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --ks "$KEYSTORE_FILE" \
+              --ks-pass "pass:$STORE_PASS" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --key-pass "pass:$KEY_PASS" \
+              --out dist-apk/EduNex-release-signed.apk \
+              dist-apk/EduNex-aligned.apk
+
+            "$APKSIGNER" verify --verbose --print-certs dist-apk/EduNex-release-signed.apk
+            rm -f dist-apk/EduNex-unsigned.apk dist-apk/EduNex-aligned.apk
+
+            APK_SHA256=$("$APKSIGNER" verify --print-certs dist-apk/EduNex-release-signed.apk \
+              | awk '/certificate SHA-256 digest:/ {print tolower($NF); exit}')
+
+            echo "Keystore / Upload SHA-256: $EXPECTED_SHA256"
+            echo "Signed APK        SHA-256: $APK_SHA256"
+            if [ -z "$EXPECTED_SHA256" ] || [ "$EXPECTED_SHA256" != "$APK_SHA256" ]; then
+              echo "ERROR: APK certificate SHA-256 does not match the upload keystore!"
+              exit 1
+            fi
+            echo "Verified: APK is signed with the exact upload keystore certificate."
+          fi
+
+          if [ "$TEST_VERSION" != "true" ]; then
+            keytool -export -rfc \
+              -keystore "$KEYSTORE_FILE" \
+              -storepass "$STORE_PASS" \
+              -alias "$KEY_ALIAS" \
+              -file dist-keystore/upload_certificate.pem
+
+            KEYSTORE_B64=$(base64 -w 0 "$KEYSTORE_FILE")
+            CERT_INFO=$(LC_ALL=C keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$STORE_PASS" -alias "$KEY_ALIAS")
+
+            {
+              echo "============================================================"
+              echo "EDUNEX GOOGLE PLAY UPLOAD KEYSTORE DETAILS (AAB & APK)"
+              echo "============================================================"
+              echo "Keystore File : edunex-upload.jks"
+              echo "Key Alias     : $KEY_ALIAS"
+              echo "Store Password: $STORE_PASS"
+              echo "Key Password  : $KEY_PASS"
+              echo ""
+              echo "IMPORTANT — SAVE THESE SECRETS FOR FUTURE UPDATES:"
+              echo "In your EduNex Android GitHub repo, go to: Settings -> Secrets and variables -> Actions"
+              echo "Add these repository secrets:"
+              echo "  UPLOAD_KEYSTORE_BASE64 : (single-line base64 string below)"
+              echo "  UPLOAD_STORE_PASSWORD  : $STORE_PASS"
+              echo "  UPLOAD_KEY_ALIAS       : $KEY_ALIAS"
+              echo "  UPLOAD_KEY_PASSWORD    : $KEY_PASS"
+              echo ""
+              echo "$KEYSTORE_B64"
+              echo ""
+              echo "------------------------------------------------------------"
+              echo "CERTIFICATE FINGERPRINTS (Add SHA-1 & SHA-256 to Firebase):"
+              echo "------------------------------------------------------------"
+              echo "$CERT_INFO"
+            } > dist-keystore/KEYSTORE_INSTRUCTIONS.txt
+          fi
+
+      - name: Upload Signed AAB (Google Play Store)
+        if: steps.config.outputs.build_aab == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: EduNex-PlayStore-AAB
+          path: dist-aab/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Signed Release APK
+        if: steps.config.outputs.build_apk == 'true' && steps.config.outputs.test_version != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: EduNex-Release-APK
+          path: dist-apk/EduNex-release-signed.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Signed Test APK (Fast Test Build)
+        if: steps.config.outputs.build_apk == 'true' && steps.config.outputs.test_version == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: EduNex-Test-APK
+          path: dist-apk/EduNex-release-signed.apk
+          if-no-files-found: error
+          retention-days: 2
+
+      - name: Upload Play Keystore & Certificate Backup
+        if: steps.config.outputs.test_version != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: EduNex-Play-Keystore-Backup
+          path: dist-keystore/*
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Clean Temporary Runner Build Output & Keystore Files
+        if: always()
+        run: |
+          rm -rf dist-aab dist-apk dist-keystore
+
+  cleanup-previous-data:
+    name: Auto Delete Previous Cache & Storage Data
+    needs: build-release
+    if: ${{ always() && inputs.auto_clean_previous_data != false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Delete Previous GitHub Actions Caches, Artifacts & Log Storage
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          BUILD_RESULT: ${{ needs.build-release.result }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+          from datetime import datetime, timedelta, timezone
+
+          token = os.environ["GITHUB_TOKEN"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          current_run_id = int(os.environ["GITHUB_RUN_ID"])
+          build_result = os.environ.get("BUILD_RESULT", "unknown")
+          base_url = f"https://api.github.com/repos/{repo}"
+
+          def api_request(method, path):
+              url = f"{base_url}{path}"
+              req = urllib.request.Request(url, method=method)
+              req.add_header("Authorization", f"Bearer {token}")
+              req.add_header("Accept", "application/vnd.github+json")
+              req.add_header("X-GitHub-Api-Version", "2022-11-28")
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      body = resp.read().decode("utf-8")
+                      return resp.status, (json.loads(body) if body else None)
+              except urllib.error.HTTPError as err:
+                  err_body = err.read().decode("utf-8", errors="ignore")
+                  return err.code, err_body
+
+          def parse_ts(ts_str):
+              if not ts_str:
+                  return datetime.min.replace(tzinfo=timezone.utc)
+              return datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+
+          def paginate(endpoint, items_key, max_pages=10):
+              results = []
+              sep = "&" if "?" in endpoint else "?"
+              for page in range(1, max_pages + 1):
+                  status, data = api_request("GET", f"{endpoint}{sep}per_page=100&page={page}")
+                  if status != 200 or not isinstance(data, dict):
+                      print(f"Warning: GET {endpoint} page {page} returned {status}: {data}")
+                      break
+                  batch = data.get(items_key, [])
+                  if not batch:
+                      break
+                  results.extend(batch)
+                  if len(batch) < 100:
+                      break
+              return results
+
+          def fmt_bytes(num_bytes):
+              if num_bytes >= 1024 * 1024 * 1024:
+                  return f"{num_bytes / (1024 * 1024 * 1024):.2f} GB"
+              if num_bytes >= 1024 * 1024:
+                  return f"{num_bytes / (1024 * 1024):.2f} MB"
+              if num_bytes >= 1024:
+                  return f"{num_bytes / 1024:.2f} KB"
+              return f"{num_bytes} B"
+
+          # 1. Resolve current workflow run start time
+          run_status, run_data = api_request("GET", f"/actions/runs/{current_run_id}")
+          if run_status == 200 and isinstance(run_data, dict):
+              run_created_at = parse_ts(run_data.get("created_at"))
+              current_workflow_id = run_data.get("workflow_id")
+          else:
+              run_created_at = datetime.now(timezone.utc)
+              current_workflow_id = None
+
+          run_start_cutoff = run_created_at - timedelta(seconds=5)
+          print(f"Current run #{current_run_id} (build={build_result}, started={run_created_at.isoformat()})")
+
+          # =====================================================================
+          # 2. AUTO DELETE PREVIOUS GITHUB ACTIONS CACHES
+          # =====================================================================
+          caches = paginate("/actions/caches", "actions_caches")
+          kept_cache_ids = set()
+
+          created_this_run = [c for c in caches if parse_ts(c.get("created_at")) >= run_start_cutoff]
+          for c in created_this_run:
+              kept_cache_ids.add(c["id"])
+
+          def classify_cache(key):
+              low = (key or "").lower()
+              if "gradle" in low:
+                  return "gradle"
+              if "android-sdk" in low:
+                  return "android-sdk"
+              return "other"
+
+          for group in ("gradle", "android-sdk"):
+              has_new = any(classify_cache(c.get("key")) == group for c in created_this_run)
+              if not has_new:
+                  candidates = [
+                      c for c in caches
+                      if classify_cache(c.get("key")) == group
+                      and (
+                          parse_ts(c.get("last_accessed_at")) >= run_start_cutoff
+                          or build_result != "success"
+                      )
+                  ]
+                  if candidates:
+                      candidates.sort(
+                          key=lambda c: (parse_ts(c.get("last_accessed_at")), parse_ts(c.get("created_at"))),
+                          reverse=True,
+                      )
+                      kept_cache_ids.add(candidates[0]["id"])
+
+          deleted_caches = 0
+          freed_cache_bytes = 0
+          for c in caches:
+              cid = c["id"]
+              if cid in kept_cache_ids:
+                  continue
+              del_status, del_resp = api_request("DELETE", f"/actions/caches/{cid}")
+              if del_status in (200, 204):
+                  deleted_caches += 1
+                  freed_cache_bytes += int(c.get("size_in_bytes") or 0)
+                  print(f"Deleted previous cache: id={cid}, key={c.get('key')}, size={fmt_bytes(int(c.get('size_in_bytes') or 0))}")
+              else:
+                  print(f"Skipped/failed deleting cache id={cid}: status={del_status}, resp={del_resp}")
+
+          # =====================================================================
+          # 3. AUTO DELETE PREVIOUS GITHUB ACTIONS ARTIFACT STORAGE DATA
+          # =====================================================================
+          artifacts = paginate("/actions/artifacts", "artifacts")
+          kept_artifact_ids = set()
+          preserved_run_ids = {current_run_id}
+
+          current_artifacts = [
+              a for a in artifacts
+              if (a.get("workflow_run") or {}).get("id") == current_run_id
+          ]
+          for a in current_artifacts:
+              kept_artifact_ids.add(a["id"])
+
+          current_names = {a.get("name") for a in current_artifacts}
+          previous_artifacts = [
+              a for a in artifacts
+              if (a.get("workflow_run") or {}).get("id") != current_run_id
+          ]
+
+          # Preserve the single newest non-expired Play Keystore Backup if the current run
+          # skipped uploading one (e.g. fast test build or failed build).
+          if "EduNex-Play-Keystore-Backup" not in current_names:
+              keystore_candidates = [
+                  a for a in previous_artifacts
+                  if a.get("name") == "EduNex-Play-Keystore-Backup" and not a.get("expired", False)
+              ]
+              if keystore_candidates:
+                  keystore_candidates.sort(key=lambda a: parse_ts(a.get("created_at")), reverse=True)
+                  kept_artifact_ids.add(keystore_candidates[0]["id"])
+                  wf_id = (keystore_candidates[0].get("workflow_run") or {}).get("id")
+                  if wf_id:
+                      preserved_run_ids.add(wf_id)
+
+          # If the current build failed/cancelled, also preserve the newest release AAB/APK artifacts
+          if build_result != "success":
+              for rel_name in ("EduNex-PlayStore-AAB", "EduNex-Release-APK"):
+                  if rel_name not in current_names:
+                      rel_candidates = [
+                          a for a in previous_artifacts
+                          if a.get("name") == rel_name and not a.get("expired", False)
+                      ]
+                      if rel_candidates:
+                          rel_candidates.sort(key=lambda a: parse_ts(a.get("created_at")), reverse=True)
+                          kept_artifact_ids.add(rel_candidates[0]["id"])
+                          wf_id = (rel_candidates[0].get("workflow_run") or {}).get("id")
+                          if wf_id:
+                              preserved_run_ids.add(wf_id)
+
+          deleted_artifacts = 0
+          freed_artifact_bytes = 0
+          for a in previous_artifacts:
+              aid = a["id"]
+              if aid in kept_artifact_ids:
+                  continue
+              del_status, del_resp = api_request("DELETE", f"/actions/artifacts/{aid}")
+              if del_status in (200, 204):
+                  deleted_artifacts += 1
+                  freed_artifact_bytes += int(a.get("size_in_bytes") or 0)
+                  print(f"Deleted previous artifact: id={aid}, name={a.get('name')}, size={fmt_bytes(int(a.get('size_in_bytes') or 0))}")
+              else:
+                  print(f"Skipped/failed deleting artifact id={aid}: status={del_status}, resp={del_resp}")
+
+          # =====================================================================
+          # 4. AUTO DELETE PREVIOUS WORKFLOW RUN LOGS STORAGE
+          # =====================================================================
+          runs_endpoint = (
+              f"/actions/workflows/{current_workflow_id}/runs?status=completed"
+              if current_workflow_id
+              else "/actions/runs?status=completed"
+          )
+          completed_runs = paginate(runs_endpoint, "workflow_runs", max_pages=5)
+          deleted_logs = 0
+          for r in completed_runs:
+              rid = r.get("id")
+              if not rid or rid in preserved_run_ids:
+                  continue
+              del_status, _ = api_request("DELETE", f"/actions/runs/{rid}/logs")
+              if del_status in (200, 204):
+                  deleted_logs += 1
+
+          print("------------------------------------------------------------")
+          print(f"Cleanup complete: deleted {deleted_caches} cache(s) ({fmt_bytes(freed_cache_bytes)}), "
+                f"{deleted_artifacts} artifact(s) ({fmt_bytes(freed_artifact_bytes)}), "
+                f"and {deleted_logs} previous workflow log archive(s).")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write("### Auto Cleanup Summary\n")
+                  f.write(f"- **Deleted Previous Caches:** {deleted_caches} ({fmt_bytes(freed_cache_bytes)})\n")
+                  f.write(f"- **Deleted Previous Artifacts:** {deleted_artifacts} ({fmt_bytes(freed_artifact_bytes)})\n")
+                  f.write(f"- **Deleted Previous Run Logs:** {deleted_logs}\n")
+          PY

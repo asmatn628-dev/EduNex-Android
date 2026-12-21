@@ -1516,7 +1516,7 @@ class CampusRepository(context: Context) {
                             if (r.isNotBlank()) "Approved leave: $r" else "Approved leave"
                         }
                         val attList = bundle.attendance.toMutableList()
-                        var cursor = startD
+                        var cursor: LocalDate = startD
                         var steps = 0
                         while (!cursor.isAfter(endD) && steps < 180) {
                             val dateIso = cursor.toString()

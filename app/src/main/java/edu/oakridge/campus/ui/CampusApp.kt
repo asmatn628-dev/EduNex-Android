@@ -28,6 +28,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -388,37 +389,6 @@ fun CampusApp() {
         Toast.makeText(context, "Session expired. Please sign in again.", Toast.LENGTH_LONG).show()
     }
 
-    fun requestConfirmation(
-        title: String,
-        message: String,
-        confirmLabel: String = "Confirm & Save",
-        isDestructive: Boolean = false,
-        type: String,
-        payload: Map<String, Any?>,
-        notice: String,
-        onConfirmed: (() -> Unit)? = null
-    ) {
-        if (!isDestructive) {
-            commitMutation(
-                type = type,
-                payload = payload,
-                notice = notice,
-                onConfirmed = onConfirmed
-            )
-            return
-        }
-        pendingConfirm = PendingConfirmation(
-            title = title,
-            message = message,
-            confirmLabel = confirmLabel,
-            isDestructive = isDestructive,
-            type = type,
-            payload = payload,
-            notice = notice,
-            onConfirmed = onConfirmed
-        )
-    }
-
     fun commitMutation(
         type: String,
         payload: Map<String, Any?>,
@@ -454,6 +424,37 @@ fun CampusApp() {
         if (msg != null) {
             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
         }
+    }
+
+    fun requestConfirmation(
+        title: String,
+        message: String,
+        confirmLabel: String = "Confirm & Save",
+        isDestructive: Boolean = false,
+        type: String,
+        payload: Map<String, Any?>,
+        notice: String,
+        onConfirmed: (() -> Unit)? = null
+    ) {
+        if (!isDestructive) {
+            commitMutation(
+                type = type,
+                payload = payload,
+                notice = notice,
+                onConfirmed = onConfirmed
+            )
+            return
+        }
+        pendingConfirm = PendingConfirmation(
+            title = title,
+            message = message,
+            confirmLabel = confirmLabel,
+            isDestructive = isDestructive,
+            type = type,
+            payload = payload,
+            notice = notice,
+            onConfirmed = onConfirmed
+        )
     }
 
     fun commitConfirmedMutation(conf: PendingConfirmation) {
@@ -2795,7 +2796,11 @@ fun CampusApp() {
                     onClick = {
                         savePdfDesignSettings(draftPdf)
                         showPdfOptionsDialog = false
-                        actionNotice = if (draftPdf.isPro) "Pro PDF options saved." else "Standard PDF mode active."
+                        Toast.makeText(
+                            context,
+                            if (draftPdf.isPro) "Pro PDF options saved." else "Standard PDF mode active.",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = ForestGreen)
                 ) { Text("Save Options", color = WarmCream) }

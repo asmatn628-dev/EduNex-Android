@@ -9,6 +9,7 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.google.gson.reflect.TypeToken
 import edu.oakridge.campus.BuildConfig
+import edu.oakridge.campus.data.SafeJsonParsers.safeObjList
 import edu.oakridge.campus.model.Announcement
 import edu.oakridge.campus.model.AttendanceRecord
 import edu.oakridge.campus.model.AuthResponse
@@ -294,7 +295,8 @@ class CampusRepository(context: Context) {
     fun loadSession(): AuthResponse? {
         val raw = prefs.getString(KEY_SESSION, null) ?: return null
         return runCatching {
-            val parsed = gson.fromJson(raw, AuthResponse::class.java)
+            val obj = JsonParser.parseString(raw).asJsonObject
+            val parsed = SafeJsonParsers.parseAuthResponse(obj)
             if (parsed != null && parsed.token.isNotBlank() &&
                 parsed.user.id.isNotBlank() && parsed.user.instituteId.isNotBlank()
             ) {
@@ -399,8 +401,7 @@ class CampusRepository(context: Context) {
         val bodyStr = executeRequest(req)
         val root = JsonParser.parseString(bodyStr).asJsonObject
         val arr = root.getAsJsonArray("institutes") ?: return@withContext emptyList()
-        val type = object : TypeToken<List<PublicInstitute>>() {}.type
-        gson.fromJson<List<PublicInstitute>>(arr, type) ?: emptyList()
+        SafeJsonParsers.parsePublicInstituteList(arr)
     }
 
     suspend fun loginWithPassword(
@@ -422,11 +423,11 @@ class CampusRepository(context: Context) {
         if (root.get("requiresInstituteSelection")?.asBoolean == true) {
             val selectionToken = root.str("selectionToken")
             val arr = root.getAsJsonArray("institutes") ?: JsonArray()
-            val choicesType = object : TypeToken<List<LoginChoiceItem>>() {}.type
-            val choices = gson.fromJson<List<LoginChoiceItem>>(arr, choicesType) ?: emptyList()
+            val choices = SafeJsonParsers.parseLoginChoiceList(arr)
             LoginOutcome.RequiresInstituteSelection(selectionToken, choices)
         } else {
-            val auth = gson.fromJson(root, AuthResponse::class.java)
+            val auth = SafeJsonParsers.parseAuthResponse(root)
+                ?: throw IOException("Invalid authentication response from server.")
             saveSession(auth)
             LoginOutcome.Authenticated(auth)
         }
@@ -445,7 +446,8 @@ class CampusRepository(context: Context) {
             .post(payload.toString().toRequestBody(jsonMediaType))
             .build()
         val bodyStr = executeRequest(req)
-        val auth = gson.fromJson(bodyStr, AuthResponse::class.java)
+        val auth = SafeJsonParsers.parseAuthResponse(JsonParser.parseString(bodyStr).asJsonObject)
+            ?: throw IOException("Invalid authentication response from server.")
         saveSession(auth)
         auth
     }
@@ -540,13 +542,13 @@ class CampusRepository(context: Context) {
         if (matched && root.get("requiresInstituteSelection")?.asBoolean == true) {
             val selectionToken = root.str("selectionToken")
             val arr = root.getAsJsonArray("institutes") ?: JsonArray()
-            val choicesType = object : TypeToken<List<LoginChoiceItem>>() {}.type
-            val choices = gson.fromJson<List<LoginChoiceItem>>(arr, choicesType) ?: emptyList()
+            val choices = SafeJsonParsers.parseLoginChoiceList(arr)
             clearPendingGoogleSetup()
             return GoogleLoginOutcome.RequiresInstituteSelection(selectionToken, choices)
         }
         if (matched) {
-            val auth = gson.fromJson(root, AuthResponse::class.java)
+            val auth = SafeJsonParsers.parseAuthResponse(root)
+                ?: throw IOException("Invalid authentication response from server.")
             saveSession(auth)
             clearPendingGoogleSetup()
             return GoogleLoginOutcome.Authenticated(auth)
@@ -592,7 +594,8 @@ class CampusRepository(context: Context) {
             .post(payload.toString().toRequestBody(jsonMediaType))
             .build()
         val bodyStr = executeRequest(req)
-        val auth = gson.fromJson(bodyStr, AuthResponse::class.java)
+        val auth = SafeJsonParsers.parseAuthResponse(JsonParser.parseString(bodyStr).asJsonObject)
+            ?: throw IOException("Invalid authentication response from server.")
         saveSession(auth)
         clearPendingGoogleSetup()
         auth
@@ -606,11 +609,11 @@ class CampusRepository(context: Context) {
             .build()
         val bodyStr = executeRequest(req)
         val root = JsonParser.parseString(bodyStr).asJsonObject
-        val userEl = root.get("user") ?: return@withContext null
-        val user = gson.fromJson(userEl, SessionUser::class.java)
+        val userObj = root.get("user")?.takeIf { it.isJsonObject }?.asJsonObject ?: return@withContext null
+        val user = SafeJsonParsers.parseSessionUser(userObj)
         val current = loadSession()
-        val institute = root.get("institute")?.takeIf { !it.isJsonNull }?.let {
-            gson.fromJson(it, Institute::class.java)
+        val institute = root.get("institute")?.takeIf { it.isJsonObject }?.asJsonObject?.let {
+            SafeJsonParsers.parseInstitute(it)
         } ?: current?.institute ?: return@withContext null
         val refreshedToken = root.str("token").ifBlank { token }
         val updated = AuthResponse(token = refreshedToken, user = user, institute = institute)
@@ -636,7 +639,9 @@ class CampusRepository(context: Context) {
             .build()
         val bodyStr = executeRequest(req)
         val root = JsonParser.parseString(bodyStr).asJsonObject
-        val updatedUser = gson.fromJson(root.get("user"), SessionUser::class.java)
+        val userObj = root.get("user")?.takeIf { it.isJsonObject }?.asJsonObject
+            ?: throw IOException("Invalid password update response from server.")
+        val updatedUser = SafeJsonParsers.parseSessionUser(userObj)
         loadSession()?.let { current ->
             saveSession(current.copy(user = updatedUser))
         }
@@ -759,52 +764,25 @@ class CampusRepository(context: Context) {
         val root = JsonParser.parseString(jsonStr).asJsonObject
         val instObj = root.getAsJsonObject("institute")
             ?: throw IOException("Server response is missing institute metadata.")
-        val safeCatalog = instObj.optList("classCatalog", String::class.java)
-        val safeDefaultFees = runCatching {
-            val el = instObj.get("classDefaultFees")
-            if (el != null && el.isJsonObject) {
-                val type = object : TypeToken<Map<String, Double>>() {}.type
-                gson.fromJson<Map<String, Double>>(el, type).orEmpty()
-            } else emptyMap()
-        }.getOrDefault(emptyMap())
-        val safeCredStatuses = runCatching {
-            val el = root.get("credentialStatuses")
-            if (el != null && el.isJsonObject) {
-                val type = object : TypeToken<Map<String, edu.oakridge.campus.model.CredentialStatusSummary>>() {}.type
-                gson.fromJson<Map<String, edu.oakridge.campus.model.CredentialStatusSummary>>(el, type).orEmpty()
-            } else emptyMap()
-        }.getOrDefault(emptyMap())
+        val safeCredStatuses = SafeJsonParsers.parseCredentialStatuses(root.get("credentialStatuses"))
 
         return InstituteBundle(
-            institute = Institute(
-                id = instObj.str("id"),
-                name = instObj.str("name"),
-                instituteType = instObj.str("instituteType").ifBlank { "School" },
-                code = instObj.str("code"),
-                tagline = instObj.str("tagline"),
-                address = instObj.str("address"),
-                phone = instObj.str("phone"),
-                email = instObj.str("email"),
-                academicYear = instObj.str("academicYear"),
-                logoUrl = instObj.str("logoUrl"),
-                classCatalog = safeCatalog,
-                classDefaultFees = safeDefaultFees
-            ),
-            classes = root.optList("classes", ClassSection::class.java),
-            subjects = root.optList("subjects", SubjectRecord::class.java),
-            teachers = root.optList("teachers", TeacherProfile::class.java),
-            students = root.optList("students", StudentRecord::class.java),
-            attendance = root.optList("attendance", AttendanceRecord::class.java),
-            grades = root.optList("grades", GradeRecord::class.java),
-            classTests = root.optList("classTests", ClassTest::class.java),
-            homework = root.optList("homework", HomeworkAssignment::class.java),
-            fees = root.optList("fees", FeeInvoice::class.java),
-            payroll = root.optList("payroll", PayrollRecord::class.java),
-            teacherAttendance = root.optList("teacherAttendance", TeacherAttendanceRecord::class.java),
-            timetable = root.optList("timetable", TimetableSlot::class.java),
-            leaveRequests = root.optList("leaveRequests", LeaveRequest::class.java),
-            calendarEvents = root.optList("calendarEvents", CalendarEvent::class.java),
-            announcements = root.optList("announcements", Announcement::class.java),
+            institute = SafeJsonParsers.parseInstitute(instObj),
+            classes = root.safeObjList("classes", SafeJsonParsers::parseClassSection),
+            subjects = root.safeObjList("subjects", SafeJsonParsers::parseSubject),
+            teachers = root.safeObjList("teachers", SafeJsonParsers::parseTeacher),
+            students = root.safeObjList("students", SafeJsonParsers::parseStudent),
+            attendance = root.safeObjList("attendance", SafeJsonParsers::parseAttendance),
+            grades = root.safeObjList("grades", SafeJsonParsers::parseGrade),
+            classTests = root.safeObjList("classTests", SafeJsonParsers::parseClassTest),
+            homework = root.safeObjList("homework", SafeJsonParsers::parseHomework),
+            fees = root.safeObjList("fees", SafeJsonParsers::parseFeeInvoice),
+            payroll = root.safeObjList("payroll", SafeJsonParsers::parsePayroll),
+            teacherAttendance = root.safeObjList("teacherAttendance", SafeJsonParsers::parseTeacherAttendance),
+            timetable = root.safeObjList("timetable", SafeJsonParsers::parseTimetableSlot),
+            leaveRequests = root.safeObjList("leaveRequests", SafeJsonParsers::parseLeaveRequest),
+            calendarEvents = root.safeObjList("calendarEvents", SafeJsonParsers::parseCalendarEvent),
+            announcements = root.safeObjList("announcements", SafeJsonParsers::parseAnnouncement),
             credentialStatuses = safeCredStatuses,
             lastSyncedAt = root.str("lastSyncedAt"),
             syncVersion = root.str("syncVersion")
